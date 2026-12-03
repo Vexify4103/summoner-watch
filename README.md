@@ -47,7 +47,10 @@ the first 5 keys of the top row are enemies 1-5.
 | Row | Keys |
 |---|---|
 | Top | Enemy x5, Cosmic Insight Edit, Undo / Reset, Switch Profile |
-| Second | Timer x4 (or up to 8): soonest timer, 2nd soonest, ... |
+| Second (and third) | Timer x4 (or up to 8): soonest timer, 2nd soonest, ... |
+
+Timer keys set to Auto are numbered row by row: left to right, then the next row. On a
+Stream Deck + they continue after the four dials.
 
 A **Timer** key shows the champion, spell, countdown and a bar. **Tap = 5 s less** (for a late
 press), **hold = cancel**. Timer keys are optional; the enemy keys already show their countdowns.

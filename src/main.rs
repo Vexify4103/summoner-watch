@@ -47,6 +47,11 @@ struct Instance {
     encoder: bool,
     /// Key columns of the device this action is on.
     cols: usize,
+    device: String,
+    /// (row, column) on the device.
+    pos: (usize, usize),
+    /// Timer without a chosen rank: numbered automatically.
+    auto: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -106,14 +111,35 @@ fn order_timers(mut list: Vec<(usize, usize, f64, f64)>, frozen: Option<&[(usize
 
 /// Enemy index or timer rank for an action. `cols` = key columns of that device
 /// (Stream Deck + = 4, Stream Deck XL = 8, MK.2 = 5).
-fn slot_for(kind: Kind, settings: &Value, coords: &Value, cols: usize) -> usize {
-    let col = coords["column"].as_u64().unwrap_or(0) as usize;
-    let row = coords["row"].as_u64().unwrap_or(0) as usize;
-    let explicit = settings["slot"]
+fn position(coords: &Value) -> (usize, usize) {
+    let at = |k: &str| coords[k].as_u64().unwrap_or(0) as usize;
+    (at("row"), at("column"))
+}
+
+fn explicit_slot(settings: &Value) -> Option<usize> {
+    settings["slot"]
         .as_str()
         .and_then(|s| s.parse::<usize>().ok())
         .or_else(|| settings["slot"].as_u64().map(|n| n as usize))
-        .filter(|n| *n >= 1);
+        .filter(|n| *n >= 1)
+}
+
+fn has_slot(settings: &Value) -> bool {
+    explicit_slot(settings).is_some()
+}
+
+/// Ranks for automatic Timer keys on one device, given their (row, column)
+/// positions: reading order (row by row, left to right), after the device's
+/// automatic dials. Returns ranks in the order of `keys`.
+fn timer_key_ranks(keys: &[(usize, usize)], auto_dials: usize) -> Vec<usize> {
+    keys.iter()
+        .map(|pos| (auto_dials + keys.iter().filter(|other| *other < pos).count()).min(7))
+        .collect()
+}
+
+fn slot_for(kind: Kind, settings: &Value, coords: &Value, cols: usize) -> usize {
+    let (row, col) = position(coords);
+    let explicit = explicit_slot(settings);
     match (kind, explicit) {
         (Kind::Enemy, Some(n)) => (n - 1).min(4),
         (Kind::Dial, Some(n)) => (n - 1).min(7),
@@ -124,6 +150,33 @@ fn slot_for(kind: Kind, settings: &Value, coords: &Value, cols: usize) -> usize 
 }
 
 impl App {
+    /// Numbers automatic Timer keys row by row on each device. Dials keep their
+    /// column; keys follow the device's automatic dials (Stream Deck +).
+    fn number_timer_keys(&mut self) {
+        let mut devices: Vec<String> = self
+            .instances
+            .values()
+            .filter(|i| i.kind == Kind::Dial && i.auto && !i.encoder)
+            .map(|i| i.device.clone())
+            .collect();
+        devices.sort();
+        devices.dedup();
+        for device in devices {
+            let on_device = |i: &Instance| i.kind == Kind::Dial && i.auto && i.device == device;
+            let auto_dials = self.instances.values().filter(|i| on_device(i) && i.encoder).count();
+            let keys: Vec<String> =
+                self.instances.iter().filter(|(_, i)| on_device(i) && !i.encoder).map(|(c, _)| c.clone()).collect();
+            let positions: Vec<_> = keys.iter().map(|c| self.instances[c].pos).collect();
+            for (ctx, rank) in keys.iter().zip(timer_key_ranks(&positions, auto_dials)) {
+                let i = self.instances.get_mut(ctx).expect("collected above");
+                if i.slot != rank {
+                    i.slot = rank;
+                    i.shown.clear();
+                }
+            }
+        }
+    }
+
     fn log(&mut self, msg: impl Into<String>) {
         self.out.push(json!({ "event": "logMessage", "payload": { "message": msg.into() } }));
     }
@@ -446,10 +499,23 @@ impl App {
                 let cols = ev["device"].as_str().and_then(|d| self.device_cols.get(d)).copied().unwrap_or(4);
                 let slot = slot_for(kind, &p["settings"], &p["coordinates"], cols);
                 let encoder = p["controller"].as_str() == Some("Encoder");
+                let device = ev["device"].as_str().unwrap_or("").to_string();
                 self.instances.insert(
                     ctx,
-                    Instance { kind, slot, shown: String::new(), down: None, pending_tap: None, encoder, cols },
+                    Instance {
+                        kind,
+                        slot,
+                        shown: String::new(),
+                        down: None,
+                        pending_tap: None,
+                        encoder,
+                        cols,
+                        device,
+                        pos: position(&p["coordinates"]),
+                        auto: !has_slot(&p["settings"]),
+                    },
                 );
+                self.number_timer_keys();
             }
             "deviceDidConnect" => {
                 if let (Some(id), Some(c)) = (ev["device"].as_str(), ev["deviceInfo"]["size"]["columns"].as_u64()) {
@@ -458,12 +524,16 @@ impl App {
             }
             "willDisappear" => {
                 self.instances.remove(&ctx);
+                self.number_timer_keys();
             }
             "didReceiveSettings" => {
                 if let Some(i) = self.instances.get_mut(&ctx) {
                     i.slot = slot_for(i.kind, &p["settings"], &p["coordinates"], i.cols);
+                    i.pos = position(&p["coordinates"]);
+                    i.auto = !has_slot(&p["settings"]);
                     i.shown.clear();
                 }
+                self.number_timer_keys();
             }
             "didReceiveGlobalSettings" => {
                 *self.settings.lock().unwrap() = Settings::from_json(&p["settings"]);
@@ -1000,5 +1070,16 @@ mod tests {
         // Explicit setting wins.
         assert_eq!(slot_for(Kind::Enemy, &json!({ "slot": "2" }), &at(7, 3), 8), 1);
         assert_eq!(slot_for(Kind::Dial, &none, &at(6, 2), 8), 6);
+    }
+
+    #[test]
+    fn auto_timer_keys_are_numbered_row_by_row() {
+        // Two rows of four timer keys (row, column), in any order.
+        let keys = [(2, 0), (1, 3), (1, 0), (2, 3), (1, 1), (2, 1), (1, 2), (2, 2)];
+        assert_eq!(timer_key_ranks(&keys, 0), [4, 3, 0, 7, 1, 5, 2, 6]);
+        // Stream Deck +: four automatic dials come first, keys continue at 5.
+        assert_eq!(timer_key_ranks(&[(1, 1), (1, 0)], 4), [5, 4]);
+        // More than eight timers repeat the last rank.
+        assert_eq!(timer_key_ranks(&[(0, 0), (0, 1)], 7), [7, 7]);
     }
 }
