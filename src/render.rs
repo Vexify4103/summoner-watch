@@ -59,6 +59,7 @@ fn image(x: i32, y: i32, size: i32, href: &str) -> String {
 /// Enemy key: champion on top, both summoner spells below with their timers.
 /// `states` is indexed like `enemy.spells`; `order` says which spell goes left (short press).
 /// `hidden` (by spell index) marks ignored spells; one visible spell is drawn centered.
+#[allow(clippy::too_many_arguments)]
 pub fn enemy_key(
     enemy: Option<&Enemy>,
     slot: usize,
@@ -67,11 +68,13 @@ pub fn enemy_key(
     hidden: [bool; 2],
     insight: bool,
     edit_mode: bool,
+    // Shown without an enemy: "no game" or "team unknown".
+    idle: &str,
 ) -> String {
     let mut b = String::new();
     let Some(e) = enemy else {
         b += &text(72, 62, 24, "#8b949e", &format!("Enemy {}", slot + 1));
-        b += &text(72, 92, 16, "#6e7681", "no game");
+        b += &text(72, 92, 16, "#6e7681", idle);
         if edit_mode {
             b += &format!(r#"<rect x="3" y="3" width="138" height="138" fill="none" stroke="{GOLD}" stroke-width="6"/>"#);
         }

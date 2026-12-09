@@ -84,6 +84,8 @@ struct App {
     sync_status: String,
     /// Team-sync room seed of the current match (None when spectating).
     match_seed: Option<String>,
+    /// In a match, but your team could not be told (see `Update::UnknownTeam`).
+    team_unknown: bool,
     /// True once the relay sent a snapshot on this connection: changes then go
     /// through the relay. Otherwise they stay local and are merged on reconnect.
     sync_live: bool,
@@ -215,6 +217,8 @@ impl App {
         };
         let status = if !s.sync_enabled {
             "Off"
+        } else if self.team_unknown {
+            "Can't tell your team"
         } else if self.enemies.is_empty() {
             "Waiting for a game"
         } else if self.match_seed.is_none() {
@@ -599,6 +603,7 @@ impl App {
                 let same_game = list.len() == self.enemies.len()
                     && list.iter().zip(&self.enemies).all(|(a, b)| a.champ_id == b.champ_id);
                 self.match_seed = seed;
+                self.team_unknown = false;
                 if !same_game {
                     self.clear_timers();
                     self.manual_insight = [None; 5];
@@ -611,7 +616,8 @@ impl App {
                 self.enemies = list;
                 self.refresh_sync();
             }
-            Update::NoGame => {
+            Update::NoGame | Update::UnknownTeam => {
+                self.team_unknown = matches!(u, Update::UnknownTeam);
                 self.instances.values_mut().for_each(|i| i.pending_tap = None);
                 self.enemies.clear();
                 self.match_seed = None;
@@ -708,7 +714,7 @@ impl App {
                     self.insight(inst.slot),
                     self.edit_mode,
                     inst.slot
-                )
+                ) + if self.team_unknown { "|team?" } else { "" }
             }
             Kind::Dial => format!(
                 "{:?}",
@@ -732,6 +738,7 @@ impl App {
                 self.hidden(inst.slot),
                 self.insight(inst.slot),
                 self.edit_mode,
+                if self.team_unknown { "team unknown" } else { "no game" },
             ),
             Kind::Dial => {
                 let entry = running
@@ -813,6 +820,7 @@ fn main() {
         sync: sync::Client::spawn(),
         sync_status: "Off".into(),
         match_seed: None,
+        team_unknown: false,
         sync_live: false,
         inspectors: Vec::new(),
         frozen: None,
@@ -862,7 +870,7 @@ mod tests {
             league_running: Arc::new(AtomicBool::new(false)), instances: HashMap::new(), device_cols: HashMap::new(), enemies,
             timers: [[None; 3]; 5], fresh: [[None; 3]; 5], manual_insight: [None; 5], edit_mode: false,
             history: VecDeque::new(), sync: sync::Client::spawn(), sync_status: "Off".into(),
-            match_seed: Some("ab".repeat(32)), sync_live: false, inspectors: Vec::new(), frozen: None, out: Vec::new(),
+            match_seed: Some("ab".repeat(32)), team_unknown: false, sync_live: false, inspectors: Vec::new(), frozen: None, out: Vec::new(),
         }
     }
 

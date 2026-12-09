@@ -86,6 +86,9 @@ impl Enemy {
 pub enum Update {
     /// Enemies, and the match seed for team sync (None when spectating).
     Game(Vec<Enemy>, Option<String>),
+    /// You play in a match, but neither your name nor your champion shows
+    /// which team you are on (e.g. names hidden). Nothing is guessed.
+    UnknownTeam,
     NoGame,
     Log(String),
 }
@@ -292,8 +295,14 @@ fn build_spell(raw: &str, display: &str, dd: &mut Option<DDragon>, web: &ureq::A
     Spell { cooldown: fallback_cooldown(&id), name, icon: String::new(), id }
 }
 
-/// Returns (my riot id, match seed, enemies) or None when no game is running.
-fn read_players(local: &ureq::Agent) -> Option<(String, Option<String>, Vec<RawEnemy>)> {
+enum Players {
+    /// (my riot id, match seed, enemies). No seed when spectating.
+    Known(String, Option<String>, Vec<RawEnemy>),
+    UnknownTeam,
+}
+
+/// Returns None when no game is running.
+fn read_players(local: &ureq::Agent) -> Option<Players> {
     // LOL_LIVE_URL only exists for local testing (tools/fake_deck).
     let base = std::env::var("LOL_LIVE_URL").unwrap_or_else(|_| LIVE.to_string());
     let list = get_json(local, &format!("{base}/playerlist"), None).ok()?;
@@ -301,16 +310,54 @@ fn read_players(local: &ureq::Agent) -> Option<(String, Option<String>, Vec<RawE
         .ok()
         .and_then(|v| v.as_str().map(String::from))
         .unwrap_or_default();
-    parse_players(&list, me)
+    // Only needed when the name is not found; spectators get no abilities.
+    let abilities = || get_json(local, &format!("{base}/activeplayerabilities"), None).ok();
+    parse_players(&list, me, abilities)
 }
 
-fn parse_players(list: &Value, me: String) -> Option<(String, Option<String>, Vec<RawEnemy>)> {
+fn champ_id_of(p: &Value) -> &str {
+    p["rawChampionName"].as_str().unwrap_or("").trim_start_matches("game_character_displayname_")
+}
+
+/// Your team from your own champion's abilities ("AnnieQ", "AnniePassive", ...):
+/// the player whose champion id starts the most ability ids; the longest id
+/// wins a tie ("ViktorQ" also starts with "Vi"). None when unclear, e.g. the
+/// same champion on both teams.
+fn team_by_champion<'a>(players: &'a [Value], abilities: &Value) -> Option<&'a str> {
+    let ids: Vec<String> = ["Q", "W", "E", "R", "Passive"]
+        .iter()
+        .filter_map(|k| abilities[*k]["id"].as_str())
+        .map(str::to_lowercase)
+        .collect();
+    let score = |p: &Value| {
+        let champ = champ_id_of(p).to_lowercase();
+        let hits = if champ.is_empty() { 0 } else { ids.iter().filter(|id| id.starts_with(&champ)).count() };
+        (hits, champ.len())
+    };
+    let best = players.iter().map(score).max().filter(|(hits, _)| *hits > 0)?;
+    let mut teams = players.iter().filter(|p| score(p) == best).filter_map(|p| p["team"].as_str());
+    let team = teams.next()?;
+    teams.all(|t| t == team).then_some(team)
+}
+
+fn parse_players(list: &Value, me: String, abilities: impl FnOnce() -> Option<Value>) -> Option<Players> {
     let players = list.as_array()?;
     let id_of = |p: &Value| p["riotId"].as_str().or(p["summonerName"].as_str()).unwrap_or("").to_string();
-    let team = players
+    let by_name = players
         .iter()
         .find(|p| !me.is_empty() && id_of(p).eq_ignore_ascii_case(&me))
         .and_then(|p| p["team"].as_str());
+    let team = match by_name {
+        Some(team) => Some(team),
+        // Abilities exist only for a player in the match, never for spectators.
+        None => match abilities() {
+            Some(a) if a.is_object() => match team_by_champion(players, &a) {
+                Some(team) => Some(team),
+                None => return Some(Players::UnknownTeam),
+            },
+            _ => None,
+        },
+    };
     let seed = team.map(|team| match_seed(players.iter().map(id_of), team));
     let my_team = team.unwrap_or("ORDER").to_string(); // spectating: show the red side
     let spell = |p: &Value, k: &str| {
@@ -322,7 +369,7 @@ fn parse_players(list: &Value, me: String) -> Option<(String, Option<String>, Ve
         .filter(|p| p["team"].as_str() != Some(my_team.as_str()))
         .map(|p| RawEnemy {
             riot_id: id_of(p),
-            champ_id: p["rawChampionName"].as_str().unwrap_or("").trim_start_matches("game_character_displayname_").to_string(),
+            champ_id: champ_id_of(p).to_string(),
             champ_name: p["championName"].as_str().unwrap_or("?").to_string(),
             position: p["position"].as_str().unwrap_or("").to_uppercase(),
             level: p["level"].as_u64().unwrap_or(1) as u32,
@@ -330,7 +377,7 @@ fn parse_players(list: &Value, me: String) -> Option<(String, Option<String>, Ve
             boots: boots_of(p),
         })
         .collect();
-    Some((me, seed, enemies))
+    Some(Players::Known(me, seed, enemies))
 }
 
 /// Same value for everyone on one team in one match, different for the other
@@ -448,7 +495,17 @@ pub fn spawn(settings: Arc<Mutex<Settings>>, league_running: Arc<AtomicBool>, tx
 
         loop {
             match read_players(&local) {
-                Some((me, seed, raw)) if !raw.is_empty() => {
+                Some(Players::UnknownTeam) => {
+                    misses = 0;
+                    // An empty state marks "unknown team", so it is sent once.
+                    let state = (Vec::new(), None);
+                    if last.as_ref() != Some(&state) {
+                        let _ = tx.send(Update::Log("Could not tell your team; enemy keys stay empty".into()));
+                        let _ = tx.send(Update::UnknownTeam);
+                        last = Some(state);
+                    }
+                }
+                Some(Players::Known(me, seed, raw)) if !raw.is_empty() => {
                     misses = 0;
                     if dd.is_none() && Instant::now() >= dd_retry {
                         match DDragon::load(&web) {
@@ -534,6 +591,22 @@ mod tests {
         })
     }
 
+    /// Ability ids of the given champion, as /activeplayerabilities reports them.
+    fn abilities(champ: &str) -> Value {
+        json!({
+            "Q": { "id": format!("{champ}Q") }, "W": { "id": format!("{champ}W") },
+            "E": { "id": format!("{champ}E") }, "R": { "id": format!("{champ}R") },
+            "Passive": { "id": format!("{champ}Passive") }
+        })
+    }
+
+    fn known(list: &Value, me: &str, abilities: Option<Value>) -> (String, Option<String>, Vec<RawEnemy>) {
+        match parse_players(list, me.into(), || abilities) {
+            Some(Players::Known(me, seed, enemies)) => (me, seed, enemies),
+            _ => panic!("expected a known team"),
+        }
+    }
+
     #[test]
     fn picks_enemy_team_and_parses_spells_and_boots() {
         let list = json!([
@@ -542,7 +615,7 @@ mod tests {
             player("Foe#2", "CHAOS", "Lux", "SummonerHeal", "SummonerFlash", &[]),
             player("Foe#3", "CHAOS", "Jinx", "SummonerHeal", "SummonerFlash", &[3171]),
         ]);
-        let (me, _, enemies) = parse_players(&list, "me#euw".into()).unwrap();
+        let (me, _, enemies) = known(&list, "me#euw", None);
         assert_eq!(me, "me#euw");
         assert_eq!(enemies.len(), 3);
         assert_eq!(enemies[0].champ_id, "MonkeyKing");
@@ -574,10 +647,41 @@ mod tests {
             player("A#1", "ORDER", "Ahri", "SummonerFlash", "SummonerDot", &[]),
             player("B#1", "CHAOS", "Lux", "SummonerFlash", "SummonerHeal", &[]),
         ]);
-        let (_, seed, enemies) = parse_players(&list, String::new()).unwrap();
+        let (_, seed, enemies) = known(&list, "", None);
         assert_eq!(enemies.len(), 1);
         assert_eq!(enemies[0].riot_id, "B#1");
         assert!(seed.is_none(), "spectators never join a team room");
+    }
+
+    #[test]
+    fn hidden_name_falls_back_to_own_champion() {
+        let list = json!([
+            player("A#1", "ORDER", "Ahri", "SummonerFlash", "SummonerDot", &[]),
+            player("B#1", "CHAOS", "Viktor", "SummonerFlash", "SummonerHeal", &[]),
+            player("C#1", "CHAOS", "Vi", "SummonerFlash", "SummonerSmite", &[]),
+        ]);
+        // Red side, name not in the list: enemies are blue, not your own team.
+        let (_, seed, enemies) = known(&list, "Hidden", Some(abilities("Vi")));
+        assert_eq!(enemies.iter().map(|e| e.riot_id.as_str()).collect::<Vec<_>>(), ["A#1"]);
+        assert!(seed.is_some());
+        // "ViktorQ" also starts with "Vi": the longer champion id wins.
+        let (_, _, enemies) = known(&list, "", Some(abilities("Viktor")));
+        assert_eq!(enemies[0].riot_id, "A#1");
+        // Blue side.
+        let (_, _, enemies) = known(&list, "Hidden", Some(abilities("Ahri")));
+        assert_eq!(enemies.len(), 2);
+    }
+
+    #[test]
+    fn unclear_team_is_not_guessed() {
+        // Same champion on both teams (One for All).
+        let list = json!([
+            player("A#1", "ORDER", "Ahri", "SummonerFlash", "SummonerDot", &[]),
+            player("B#1", "CHAOS", "Ahri", "SummonerFlash", "SummonerHeal", &[]),
+        ]);
+        assert!(matches!(parse_players(&list, "Hidden".into(), || Some(abilities("Ahri"))), Some(Players::UnknownTeam)));
+        // Abilities that match nobody.
+        assert!(matches!(parse_players(&list, "Hidden".into(), || Some(abilities("Zed"))), Some(Players::UnknownTeam)));
     }
 
     #[test]
@@ -587,7 +691,7 @@ mod tests {
             player("B#1", "ORDER", "Lux", "SummonerFlash", "SummonerHeal", &[]),
             player("C#1", "CHAOS", "Jinx", "SummonerFlash", "SummonerHeal", &[]),
         ]);
-        let seed = |me: &str| parse_players(&list, me.into()).unwrap().1.unwrap();
+        let seed = |me: &str| known(&list, me, None).1.unwrap();
         assert_eq!(seed("A#1"), seed("b#1"));
         assert_ne!(seed("A#1"), seed("C#1"));
         assert_eq!(seed("A#1").len(), 64);
